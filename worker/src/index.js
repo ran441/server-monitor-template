@@ -136,17 +136,106 @@ const utc8MonthRange = (ym) => {
 };
 
 const round1 = (v) => Math.round(v * 10) / 10;
+const round2 = (v) => Math.round(v * 100) / 100;
+
+function certLabels(certs) {
+  const counts = new Map();
+  const split = (p) => {
+    const parts = String(p || "").split("/").filter(Boolean);
+    const name = parts.length ? parts[parts.length - 1] : String(p || "cert");
+    const parent = parts.length >= 2 ? parts[parts.length - 2] : name;
+    return [parent, name];
+  };
+  for (const c of certs) {
+    const [parent] = split(c?.path);
+    counts.set(parent, (counts.get(parent) || 0) + 1);
+  }
+  return certs.map((c) => {
+    const [parent, name] = split(c?.path);
+    return (counts.get(parent) || 0) > 1 ? `${parent}/${name}` : parent;
+  });
+}
+
+function computeNetworkState(netRaw, bootId, prevNet, nowSec) {
+  if (!isObj(netRaw) || numOrNull(netRaw.rx_bytes) === null || numOrNull(netRaw.tx_bytes) === null) {
+    return { network: {}, nextNet: isObj(prevNet) ? prevNet : null };
+  }
+  const iface = String(netRaw.iface || "");
+  const rx = Math.round(nonNeg(netRaw.rx_bytes));
+  const tx = Math.round(nonNeg(netRaw.tx_bytes));
+  const errs = Math.round(nonNeg(netRaw.errs));
+  const drops = Math.round(nonNeg(netRaw.drops));
+  const { date: dayKey } = utc8Parts(nowSec);
+  const monthKey = dayKey.slice(0, 7);
+
+  let nextNet;
+  if (!isObj(prevNet) || numOrNull(prevNet.rx_bytes) === null || numOrNull(prevNet.tx_bytes) === null) {
+    nextNet = {
+      iface, boot_id: bootId, rx_bytes: rx, tx_bytes: tx, errs, drops,
+      day: dayKey, month: monthKey, daily_rx: 0, daily_tx: 0, monthly_rx: 0, monthly_tx: 0,
+      last_rx_delta: 0, last_tx_delta: 0, last_errs_delta: 0, last_drops_delta: 0,
+    };
+  } else {
+    const sameIf = String(prevNet.iface || "") === iface;
+    const pBoot = String(prevNet.boot_id || "");
+    const rebooted = sameIf && pBoot && bootId && pBoot !== bootId;
+    const sameBoot = sameIf && pBoot === bootId && rx >= nonNeg(prevNet.rx_bytes) && tx >= nonNeg(prevNet.tx_bytes);
+    const d = (cur, prev) => (rebooted ? cur : sameBoot ? Math.max(0, cur - Math.round(nonNeg(prev))) : 0);
+    const dr = d(rx, prevNet.rx_bytes), dx = d(tx, prevNet.tx_bytes);
+    const de = d(errs, prevNet.errs), dd = d(drops, prevNet.drops);
+    const sameD = String(prevNet.day || "") === dayKey;
+    const sameM = String(prevNet.month || "") === monthKey;
+    nextNet = {
+      iface, boot_id: bootId, rx_bytes: rx, tx_bytes: tx, errs, drops,
+      day: dayKey, month: monthKey,
+      daily_rx: (sameD ? Math.round(nonNeg(prevNet.daily_rx)) : 0) + dr,
+      daily_tx: (sameD ? Math.round(nonNeg(prevNet.daily_tx)) : 0) + dx,
+      monthly_rx: (sameM ? Math.round(nonNeg(prevNet.monthly_rx)) : 0) + dr,
+      monthly_tx: (sameM ? Math.round(nonNeg(prevNet.monthly_tx)) : 0) + dx,
+      last_rx_delta: dr, last_tx_delta: dx, last_errs_delta: de, last_drops_delta: dd,
+    };
+  }
+
+  return {
+    network: {
+      iface, rx_bytes: rx, tx_bytes: tx,
+      rx_delta_bytes: nextNet.last_rx_delta, tx_delta_bytes: nextNet.last_tx_delta,
+      daily_rx_bytes: nextNet.daily_rx, daily_tx_bytes: nextNet.daily_tx,
+      monthly_rx_bytes: nextNet.monthly_rx, monthly_tx_bytes: nextNet.monthly_tx,
+      errs_delta: nextNet.last_errs_delta, drops_delta: nextNet.last_drops_delta,
+    },
+    nextNet: {
+      iface: nextNet.iface, boot_id: nextNet.boot_id,
+      rx_bytes: nextNet.rx_bytes, tx_bytes: nextNet.tx_bytes,
+      errs: nextNet.errs, drops: nextNet.drops,
+      day: nextNet.day, month: nextNet.month,
+      daily_rx: nextNet.daily_rx, daily_tx: nextNet.daily_tx,
+      monthly_rx: nextNet.monthly_rx, monthly_tx: nextNet.monthly_tx,
+    },
+  };
+}
 
 /**
- * 集中聚合 agent 上报的秒级原始样本（每条: [ts, cpu_total, cpu_idle, cpu_iowait, cpu_steal, mem_avail_kb, swap_free_kb]）。
- * 无 samples 字段时原样透传，保持兼容旧版 agent。
+ * 第一版严格契约归一化与集中计算入口（纯函数，无旧版兼容回退）。
+ * agent 仅上报原始计数与每秒 samples，所有均值/峰值/差值/单位换算/时区累计/格式化均在此完成。
  */
-export function aggregateSamples(payload) {
-  if (!Array.isArray(payload.samples) || payload.samples.length === 0) return payload;
+export function normalizePayload(payload, prevBase = {}, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!Array.isArray(payload.samples) || payload.samples.length < 2) {
+    return { ok: false, error: "samples must contain at least 2 raw entries" };
+  }
   const raw = payload.samples
     .slice(-120)
     .filter((s) => Array.isArray(s) && s.length >= 7 && s.slice(0, 7).every((x) => typeof x === "number" && Number.isFinite(x) && x >= 0));
-  if (!raw.length) return payload;
+  if (raw.length < 2) {
+    return { ok: false, error: "invalid raw sample entries" };
+  }
+
+  const memIn = isObj(payload.memory) ? payload.memory : null;
+  const totKb = memIn ? numOrNull(memIn.total_kb) : null;
+  const swTotKb = memIn ? Math.max(0, numOrNull(memIn.swap_total_kb) ?? 0) : 0;
+  if (totKb === null || totKb <= 0) {
+    return { ok: false, error: "memory.total_kb must be a positive number" };
+  }
 
   let cpuS = 0, stlS = 0, iowS = 0, cpuN = 0, iowN = 0;
   let cpuMax = null, stlMax = null, iowMax = null;
@@ -164,52 +253,91 @@ export function aggregateSamples(payload) {
     }
   }
 
-  const memIn = isObj(payload.memory) ? payload.memory : {};
-  const totKb = numOrNull(memIn.total_kb) ?? (numOrNull(memIn.total_mb) !== null ? memIn.total_mb * 1024 : 0);
-  const swTotKb = numOrNull(memIn.swap_total_kb) ?? (numOrNull(memIn.swap_total_mb) !== null ? memIn.swap_total_mb * 1024 : 0);
-  const memPts = raw.length > 1 ? raw.slice(1) : raw;
-  let availS = 0, availMin = null, usedS = 0, usedMax = null, swS = 0, swMax = null, memN = 0;
+  const memPts = raw.slice(1);
+  let availS = 0, availMin = null, usedS = 0, usedMax = null, swS = 0, swMax = null;
   for (const s of memPts) {
     const avMb = s[5] / 1024;
-    availS += avMb; availMin = minOpt(availMin, avMb); memN += 1;
-    if (totKb > 0) {
-      const u = Math.max(0, ((totKb - s[5]) * 100) / totKb);
-      usedS += u; usedMax = maxOpt(usedMax, u);
-    }
+    availS += avMb; availMin = minOpt(availMin, avMb);
+    const u = Math.max(0, ((totKb - s[5]) * 100) / totKb);
+    usedS += u; usedMax = maxOpt(usedMax, u);
     if (swTotKb > 0) {
       const sw = Math.max(0, ((swTotKb - s[6]) * 100) / swTotKb);
       swS += sw; swMax = maxOpt(swMax, sw);
     }
   }
+  const memN = memPts.length;
+  const memory = {
+    total_mb: round1(totKb / 1024),
+    avail_mb: round1(availS / memN),
+    avail_min_mb: round1(availMin),
+    used_pct: round1(usedS / memN),
+    used_max_pct: round1(usedMax),
+    swap_total_mb: round1(swTotKb / 1024),
+    swap_used_pct: swTotKb > 0 ? round1(swS / memN) : 0,
+    swap_used_max_pct: swTotKb > 0 ? round1(swMax) : 0,
+  };
 
-  const outMem = { ...memIn };
-  if (memN > 0) {
-    outMem.total_mb = round1(totKb / 1024);
-    outMem.avail_mb = round1(availS / memN);
-    outMem.avail_min_mb = round1(availMin);
-    if (totKb > 0) {
-      outMem.used_pct = round1(usedS / memN);
-      outMem.used_max_pct = round1(usedMax);
-    }
-    outMem.swap_total_mb = round1(swTotKb / 1024);
-    if (swTotKb > 0) {
-      outMem.swap_used_pct = round1(swS / memN);
-      outMem.swap_used_max_pct = round1(swMax);
-    } else if (outMem.swap_used_pct === undefined) {
-      outMem.swap_used_pct = 0;
-    }
+  let disk = {};
+  if (isObj(payload.disk) && numOrNull(payload.disk.total_bytes) !== null) {
+    const dIn = payload.disk;
+    const total = nonNeg(dIn.total_bytes), free = nonNeg(dIn.free_bytes), avail = nonNeg(dIn.avail_bytes);
+    const used = Math.max(0, total - free);
+    const fTot = nonNeg(dIn.files_total), fFree = nonNeg(dIn.files_free), fAvail = nonNeg(dIn.files_avail);
+    const fUsed = Math.max(0, fTot - fFree), fDen = fUsed + fAvail;
+    disk = {
+      total_gb: round2(total / GIB),
+      avail_gb: round2(avail / GIB),
+      used_pct: used + avail > 0 ? round1((used * 100) / (used + avail)) : 0,
+      inode_used_pct: fDen > 0 ? round1((fUsed * 100) / fDen) : 0,
+      read_only: Boolean(dIn.read_only),
+    };
   }
 
+  let fd = {};
+  if (isObj(payload.fd) && numOrNull(payload.fd.alloc) !== null && numOrNull(payload.fd.max) !== null) {
+    const used = Math.max(0, Math.round(nonNeg(payload.fd.alloc) - nonNeg(payload.fd.free)));
+    const max = Math.round(nonNeg(payload.fd.max));
+    fd = { used, max, used_pct: max > 0 ? round2((used * 100) / max) : 0 };
+  }
+
+  const rawCerts = Array.isArray(payload.certs) ? payload.certs : [];
+  const labels = certLabels(rawCerts);
+  const certs = rawCerts.map((c, idx) => {
+    const exp = numOrNull(c?.expires_at);
+    if (c?.ok && exp !== null) {
+      return { name: labels[idx], ok: true, days_left: round2((exp - nowSec) / 86400) };
+    }
+    return { name: labels[idx], ok: false, days_left: null, error: String(c?.error || "unreadable") };
+  });
+
+  const topProcs = Array.isArray(payload.top_procs)
+    ? payload.top_procs.slice(0, 3)
+        .filter((p) => Array.isArray(p) && p.length >= 2 && numOrNull(p[1]) !== null)
+        .map(([name, kb]) => `${String(name).slice(0, 20)}:${Math.round(nonNeg(kb) / 1024)}M`)
+    : [];
+
+  const bootId = String(payload.boot_id || "").slice(0, 128);
+  const { network, nextNet } = computeNetworkState(payload.network, bootId, prevBase?.net, nowSec);
+
   return {
-    ...payload,
-    cpu_pct: cpuN > 0 ? round1(cpuS / cpuN) : numOrNull(payload.cpu_pct),
-    steal_pct: cpuN > 0 ? round1(stlS / cpuN) : numOrNull(payload.steal_pct),
-    iowait_pct: iowN > 0 ? round1(iowS / iowN) : numOrNull(payload.iowait_pct),
-    cpu_max_pct: cpuMax !== null ? round1(cpuMax) : null,
-    steal_max_pct: stlMax !== null ? round1(stlMax) : null,
-    iowait_max_pct: iowMax !== null ? round1(iowMax) : null,
-    sample_count: Math.max(cpuN, memN),
-    memory: outMem,
+    ok: true,
+    nextNet,
+    payload: {
+      ...payload,
+      cpu_pct: cpuN > 0 ? round1(cpuS / cpuN) : null,
+      steal_pct: cpuN > 0 ? round1(stlS / cpuN) : null,
+      iowait_pct: iowN > 0 ? round1(iowS / iowN) : null,
+      cpu_max_pct: cpuMax !== null ? round1(cpuMax) : null,
+      steal_max_pct: stlMax !== null ? round1(stlMax) : null,
+      iowait_max_pct: iowMax !== null ? round1(iowMax) : null,
+      sample_count: Math.max(cpuN, memN),
+      memory,
+      disk,
+      fd,
+      certs,
+      top_procs: topProcs,
+      network,
+    },
   };
 }
 
@@ -496,11 +624,13 @@ export async function handleReport(request, env, cfg = defaultConfig, nowSec = M
       return jsonResp({ ok: false, error: "max_servers limit reached" }, 403);
   }
 
-  const eff = aggregateSamples(payload);
+  const prevBase = safeObj(prevRow?.baseline_json), prevAlerts = safeObj(prevRow?.alerts_json);
+  const norm = normalizePayload(payload, prevBase, nowSec);
+  if (!norm.ok) return jsonResp({ ok: false, error: norm.error }, 400);
+  const eff = norm.payload;
   const srvCfg = mergeServerCfg(cfg, serverId);
   const { time: timeUtc8 } = utc8Parts(nowSec);
   const instantCd = Math.max(60, Number(cfg.instant_cooldown_sec ?? 1800));
-  const prevBase = safeObj(prevRow?.baseline_json), prevAlerts = safeObj(prevRow?.alerts_json);
   const snap = compactSnapshot(eff, Number(srvCfg.thresholds.monthly_tx_free_gb ?? 100));
   const inst = detectInstantEvents(prevRow, prevBase, prevAlerts, eff, nowSec, instantCd);
 
@@ -569,30 +699,32 @@ export async function handleReport(request, env, cfg = defaultConfig, nowSec = M
     boot_id: hold && inst.hasReboot ? inst.prevBoot : inst.curBoot,
     oom_kill: hold && (inst.hasOom || inst.hasReboot) ? inst.prevOom : (inst.curOom ?? inst.prevOom),
     container_restarts: nextRestarts,
+    ...(norm.nextNet ? { net: norm.nextNet } : {}),
   };
-
-  await env.DB.prepare(
-    `INSERT INTO servers (server_id, last_seen, offline_since, last_offline_alert, baseline_json, alerts_json, last_snapshot_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(server_id) DO UPDATE SET last_seen = excluded.last_seen, offline_since = excluded.offline_since,
-       last_offline_alert = excluded.last_offline_alert, baseline_json = excluded.baseline_json,
-       alerts_json = excluded.alerts_json, last_snapshot_json = excluded.last_snapshot_json`
-  ).bind(serverId, nowSec, nextOfflineSince, nextLastOfflineAlert, JSON.stringify(nextBase), JSON.stringify(nextAlerts), JSON.stringify(snap)).run();
 
   const mem = eff.memory || {}, disk = eff.disk || {}, net = eff.network || {};
   const settled = dispatchRes.ok || dispatchRes.capped;
-  await env.DB.prepare(
-    `INSERT INTO metrics (server_id, ts, cpu_pct, steal_pct, mem_avail_mb, mem_used_pct, disk_used_pct, tx_bytes, rx_bytes, alert_count, reboot_count)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(server_id, ts) DO UPDATE SET cpu_pct = excluded.cpu_pct, steal_pct = excluded.steal_pct,
-       mem_avail_mb = excluded.mem_avail_mb, mem_used_pct = excluded.mem_used_pct, disk_used_pct = excluded.disk_used_pct,
-       tx_bytes = excluded.tx_bytes, rx_bytes = excluded.rx_bytes, alert_count = excluded.alert_count, reboot_count = excluded.reboot_count`
-  ).bind(
-    serverId, nowSec, numOrNull(eff.cpu_pct), numOrNull(eff.steal_pct),
-    numOrNull(mem.avail_mb), numOrNull(mem.used_pct), numOrNull(disk.used_pct),
-    Math.round(nonNeg(net.tx_delta_bytes)), Math.round(nonNeg(net.rx_delta_bytes)),
-    alertsToSend.length > 0 && settled ? 1 : 0, inst.hasReboot && settled ? 1 : 0
-  ).run();
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO servers (server_id, last_seen, offline_since, last_offline_alert, baseline_json, alerts_json, last_snapshot_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(server_id) DO UPDATE SET last_seen = excluded.last_seen, offline_since = excluded.offline_since,
+         last_offline_alert = excluded.last_offline_alert, baseline_json = excluded.baseline_json,
+         alerts_json = excluded.alerts_json, last_snapshot_json = excluded.last_snapshot_json`
+    ).bind(serverId, nowSec, nextOfflineSince, nextLastOfflineAlert, JSON.stringify(nextBase), JSON.stringify(nextAlerts), JSON.stringify(snap)),
+    env.DB.prepare(
+      `INSERT INTO metrics (server_id, ts, cpu_pct, steal_pct, mem_avail_mb, mem_used_pct, disk_used_pct, tx_bytes, rx_bytes, alert_count, reboot_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(server_id, ts) DO UPDATE SET cpu_pct = excluded.cpu_pct, steal_pct = excluded.steal_pct,
+         mem_avail_mb = excluded.mem_avail_mb, mem_used_pct = excluded.mem_used_pct, disk_used_pct = excluded.disk_used_pct,
+         tx_bytes = excluded.tx_bytes, rx_bytes = excluded.rx_bytes, alert_count = excluded.alert_count, reboot_count = excluded.reboot_count`
+    ).bind(
+      serverId, nowSec, numOrNull(eff.cpu_pct), numOrNull(eff.steal_pct),
+      numOrNull(mem.avail_mb), numOrNull(mem.used_pct), numOrNull(disk.used_pct),
+      Math.round(nonNeg(net.tx_delta_bytes)), Math.round(nonNeg(net.rx_delta_bytes)),
+      alertsToSend.length > 0 && settled ? 1 : 0, inst.hasReboot && settled ? 1 : 0
+    ),
+  ]);
 
   return jsonResp({ ok: true, server_id: serverId, alerts_triggered: alertsToSend.length, capped: Boolean(dispatchRes.capped) });
 }

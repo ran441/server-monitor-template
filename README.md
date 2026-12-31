@@ -2,8 +2,8 @@
 
 极简、全免费、职责清晰的 Linux 服务器监控、历史曲线看板与邮件告警方案（**L3 架构**）：
 
-- **服务器侧 (`agent/`)**：纯 Python 3 标准库轻量常驻采样器，**零第三方依赖、零公网端口、常驻约 `10–15 MiB`（`MemoryMax=64M`）**。**每秒**读取 2 个 `/proc` 文件（CPU tick + 内存/Swap KiB，零子进程、零百分比/均值计算），**每 60 秒批量上报 1 次**（含最多 61 个原始点，约 `5 KiB`）并附带常规低频主机状态（根盘空间 / inode / `/proc/1/mounts` 只读检测、日/月累计出站流量与丢包错包增量、内核 `oom_kill`、FD、TCP、`systemd` 失败单元与指定服务、Docker、TLS 证书、待重启标记、可选探活、Top 3 内存进程），仅需填 **3 个必填参数**。
-- **Cloudflare 侧 (`worker/`)**：唯一计算与判定大脑（免费 Worker + D1 SQLite）。集中从每秒原始样本计算**分钟均值、1s CPU/IOwait/Steal 峰值、1s 最低可用内存与 Swap 峰值**；极简 **3 张表**（`servers` + `metrics`[1 分钟级保留 **35 天**] + `meta`），查询时由 SQL `GROUP BY` 实时聚合为 **`1m / 5m / 1h / 日 / 周 / 月`**；集中管理阈值、**2–3 分钟内检测整机失联**、调度日报/周报/月报，并托管受口令保护的 **纯内联 SVG 图表看板 (`/dashboard`)**。
+- **服务器侧 (`agent/`)**：纯 Python 3 标准库**无状态**轻量采集器，**零第三方依赖、零公网端口、零本地状态文件/零磁盘写入、零时区与计算逻辑**（常驻约 `10–15 MiB`，`MemoryMax=64M`）。**每秒**读取 2 个 `/proc` 文件（原始 CPU tick + 内存/Swap KiB），**每 60 秒批量上报 1 次**（最多 61 个原始点，约 `5 KiB`）并附带低频原始计数器（磁盘字节/inode、网卡累计 RX/TX/errs/drops、`oom_kill`、FD 原始三元组、TCP 连接数、`systemd` 失败单元与指定服务、Docker、TLS 证书过期 Unix 时间戳、待重启标记、可选探活、Top 3 进程原始 RSS KiB），仅需填 **3 个必填参数**。
+- **Cloudflare 侧 (`worker/`)**：**唯一计算、状态与判定大脑**（免费 Worker + D1 SQLite）。统一从原始载荷计算分钟均值与 1s CPU/IOwait/Steal 峰值、1s 最低可用内存与 Swap 峰值、磁盘/inode/FD 占比、网卡流量与错包/丢包差值及 `UTC+8` 日/月累计（失败自动补齐）、证书剩余天数与防碰撞标签、Top 进程展示；极简 **3 张表**（`servers` + `metrics`[1 分钟级保留 **35 天**] + `meta`），`DB.batch` 原子双写，SQL `GROUP BY` 实时聚合为 **`1m / 5m / 1h / 日 / 周 / 月`**；集中管理阈值、**2–3 分钟内检测整机失联**、调度日报/周报/月报，并托管受口令保护的 **纯内联 SVG 图表看板 (`/dashboard`)**。
 - **GitHub 侧 (`.github/`)**：统一代码仓库 + **唯一存放 SMTP 凭据的发件器**。纯 `repository_dispatch` 事件触发（无 `on: schedule`，避开 60 天无提交自动停用且几乎 0 分钟消耗），发送中文 HTML 告警、恢复、日报、周报与月报（自带纯 HTML 横向流量条形图）。
 
 ---
@@ -26,10 +26,10 @@ flowchart LR
 ```text
 server-monitor/
 ├── agent/
-│   ├── agent.py                 # 1s 原始采样 + 60s 批量上报器（Python 3.7+ 标准库，不做阈值/均值计算）
+│   ├── agent.py                 # 无状态 1s 原始采集 + 60s 批量上报器（Python 3.7+ 标准库，零计算）
 │   ├── env.example              # /etc/server-monitor.env 配置模板（3 必填 + 5 可选）
-│   ├── server-monitor.service   # systemd simple 常驻（MemoryMax=64M，Restart=always，StateDirectory）
-│   └── install.sh               # 一键安装 / 无损升级（自动清理旧 timer）/ --reconfigure / --uninstall
+│   ├── server-monitor.service   # systemd simple 常驻（MemoryMax=64M，Restart=always，只读无状态沙箱）
+│   └── install.sh               # 一键安装 / 重配 --reconfigure / 卸载 --uninstall
 ├── worker/
 │   ├── src/index.js             # CF Worker 核心：上报、告警、失联、日/周/月报、API 聚合
 │   ├── src/dashboard.js         # 零外部 CDN 响应式纯 SVG 图表看板（7 视图，自动合并柱状图）
@@ -268,7 +268,7 @@ curl -sS -i https://server-monitor.<你的子域>.workers.dev/api/overview
    docker ps --format '{{.Names}}'
    ```
 
-3. **执行一键安装**（交互式或非交互均可；升级重跑自动保留原配置与流量状态）：
+3. **执行一键安装**（交互式或非交互均可；重复运行自动保留原环境配置）：
    ```bash
    # 交互式（依次引导输入 3 必填 + 5 可选）
    sudo bash ~/server-monitor-agent/install.sh
@@ -291,8 +291,7 @@ curl -sS -i https://server-monitor.<你的子域>.workers.dev/api/overview
    | :--- | :--- | :--- |
    | `/opt/server-monitor/agent.py` | `0755 root:root` | 采集上报主脚本 |
    | `/etc/server-monitor.env` | `0600 root:root` | 配置与 `REPORT_TOKEN`（仅 root 可读） |
-   | `/etc/systemd/system/server-monitor.service` | `0644` | `Type=simple` 常驻采样（`MemoryMax=64M`、`Restart=always`） |
-   | `/var/lib/server-monitor/traffic.json` | `0700` | 持久化日/月累计流量及 `errs`/`drops` 补报队列 |
+   | `/etc/systemd/system/server-monitor.service` | `0644` | `Type=simple` 无状态常驻采集（`MemoryMax=64M`、`Restart=always`、零可写目录） |
 
 4. **✅ 阶段验收 ③（心跳 + 看板 + `GH_PAT` 实弹演练）**
    ```bash
@@ -332,7 +331,7 @@ curl -sS -i https://server-monitor.<你的子域>.workers.dev/api/overview
 - 本地只读预览采集 JSON：`sudo /opt/server-monitor/agent.py --dry-run`
 - 查看上报日志：`sudo journalctl -u server-monitor.service -n 20`
 - 修改参数：`sudo bash ~/server-monitor-agent/install.sh --reconfigure`（支持全部 8 项）
-- 无损升级脚本：上传新 `agent/` 后重跑 `sudo bash ~/server-monitor-agent/install.sh`（自动保留配置与流量基线）
+- 更新采集脚本：上传新 `agent/` 后重跑 `sudo bash ~/server-monitor-agent/install.sh`（自动保留配置，流量基线在 Worker D1 中永不丢失）
 - 彻底卸载：`sudo bash ~/server-monitor-agent/install.sh --uninstall`
 - 改阈值 / 增减监控容器：直接在 GitHub 网页改 `worker/config.json` 提交，约 30 秒自动生效（不丢 CF Secrets）
 - 轮换 `GH_PAT`：按 2.4 重建 → 更新 CF Worker `GH_PAT` 并点 **`部署`**
@@ -367,7 +366,7 @@ curl -sS -i https://server-monitor.<你的子域>.workers.dev/api/overview
 | `last_seen` | `INTEGER NOT NULL` | 最近上报 Unix 秒时间戳 |
 | `offline_since` | `INTEGER DEFAULT 0` | `0`=在线；`>0`=本次失联起始时间戳 |
 | `last_offline_alert` | `INTEGER DEFAULT 0` | 上次失联告警/复提醒时间戳 |
-| `baseline_json` | `TEXT DEFAULT '{}'` | `boot_id`、`oom_kill`、`container_restarts` 检测基线 |
+| `baseline_json` | `TEXT DEFAULT '{}'` | `boot_id`、`oom_kill`、`container_restarts` 与 `net`（网卡累计基线与日/月流量） |
 | `alerts_json` | `TEXT DEFAULT '{}'` | 活跃告警防抖与瞬时冷却状态机（健康时 `'{}'`，同行原子更新） |
 | `last_snapshot_json` | `TEXT DEFAULT '{}'` | 最近一次精简快照 JSON（失联告警与看板卡片直读） |
 
@@ -378,7 +377,7 @@ curl -sS -i https://server-monitor.<你的子域>.workers.dev/api/overview
 | `cpu_pct`, `steal_pct` | `REAL` | CPU 与 Steal 占比（%） |
 | `mem_avail_mb`, `mem_used_pct` | `REAL` | 可用内存（MiB）与已用占比（%） |
 | `disk_used_pct` | `REAL` | 根盘 `/` 已用占比（%） |
-| `tx_bytes`, `rx_bytes` | `INTEGER DEFAULT 0` | 本周期出/入站流量增量（字节，支持失败补报） |
+| `tx_bytes`, `rx_bytes` | `INTEGER DEFAULT 0` | 本周期出/入站流量增量（字节，由 Worker 基于 `baseline_json.net` 差值计算，丢包/失败自动补齐） |
 | `alert_count`, `reboot_count` | `INTEGER DEFAULT 0` | 本周期告警/重启标记（`1`/`0`），供日/周/月报汇总 |
 
 ### 3. `meta`（全局状态，固定 ≤ 5 行）

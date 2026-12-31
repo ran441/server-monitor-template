@@ -9,8 +9,7 @@
 --
 -- 执行方式（初始化执行一次即可，幂等支持重复运行）：
 --   npx wrangler d1 execute server-monitor-db --remote --file=./schema.sql
---   注意：若使用 Cloudflare 网页 D1 -> Console 粘贴执行，请直接复制 README.md 3.2 节的无注释 SQL
---        （网页 Console 解析器对 `--` 注释敏感，可能报 No SQL statements detected.）
+--   或在 Cloudflare 控制台 D1 -> Console 标签页直接粘贴执行
 --
 -- 免费额度参考（Cloudflare Workers Free Plan：10 万写/天、500 万读/天、5 GB）：
 --   - 单台机：1,440(心跳) + 1,440(明细插入) + 1,440(过期清理) = 4,320 写/天（占 4.3%）
@@ -18,7 +17,7 @@
 --   - 存储量：单台机 35 天 ≈ 50,400 行（约 5 MB），仅占 5 GB 的 0.1%
 -- ============================================================================
 
--- 表 1：servers —— 每台被监控服务器固定 1 行（月/日出站流量已由 agent 侧统一计算并上报）
+-- 表 1：servers —— 每台被监控服务器固定 1 行（差值/累计基线全部由 Worker 在此维护）
 CREATE TABLE IF NOT EXISTS servers (
   -- 主键：服务器唯一标识，与服务器 /etc/server-monitor.env 中的 SERVER_ID 一致
   server_id TEXT PRIMARY KEY,
@@ -28,7 +27,7 @@ CREATE TABLE IF NOT EXISTS servers (
   offline_since INTEGER NOT NULL DEFAULT 0,
   -- 上一次发送失联告警/复提醒的 Unix 时间戳（控制 offline_remind_sec 复提醒间隔）
   last_offline_alert INTEGER NOT NULL DEFAULT 0,
-  -- 检测差分基线 JSON：{"boot_id":"...","container_restarts":{"name":{"count":0,"started_at":"..."}}}
+  -- 检测差分基线 JSON：{"boot_id":"...","oom_kill":0,"container_restarts":{...},"net":{"iface":"...","rx_bytes":0,"tx_bytes":0,"errs":0,"drops":0,"day":"...","month":"...","daily_tx":0,"monthly_tx":0}}
   baseline_json TEXT NOT NULL DEFAULT '{}',
   -- 活跃告警与瞬时冷却状态机 JSON（健康状态下为 '{}'，与 servers 同行原子写入）
   alerts_json TEXT NOT NULL DEFAULT '{}',
@@ -50,7 +49,7 @@ CREATE TABLE IF NOT EXISTS metrics (
   mem_used_pct REAL,
   -- 根盘已用百分比（%）
   disk_used_pct REAL,
-  -- 距上次成功上报以来的出站与入站流量增量（字节，由 agent 计算并支持失败补报）
+  -- 距上次成功上报以来的出站与入站流量增量（字节，由 Worker 基于 baseline_json.net 差值计算，天然支持失败补齐）
   tx_bytes INTEGER NOT NULL DEFAULT 0,
   rx_bytes INTEGER NOT NULL DEFAULT 0,
   -- 本次上报是否触发了告警（1/0）或检测到系统重启（1/0），供日/周/月汇总统计事件次数

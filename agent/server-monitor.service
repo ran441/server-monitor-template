@@ -1,42 +1,31 @@
 [Unit]
 # 服务简述（显示在 systemctl status 与 journalctl 中）
-Description=server-monitor lightweight 1s sampler & 60s batch reporter
-# 等待系统网络栈完全上线后再运行，避免开机初期 DNS 未就绪直接报错
+Description=server-monitor stateless 1s raw metrics collector
+# 等待系统网络栈上线后再运行，避免开机初期 DNS 未就绪
 After=network-online.target
-# 弱依赖 network-online.target（即便网络未就绪也不阻塞开机流程）
 Wants=network-online.target
 
 [Service]
-# simple：轻量常驻循环，每秒读 2 个 /proc 文件攒原始样本，每 60s 批量上报 1 次
+# simple：纯内存无状态常驻循环，每秒采原始点，每 60s 批量上报 1 次至 Worker 计算
 Type=simple
-# 从仅 root 可读（0600）的配置文件注入 SERVER_ID / REPORT_URL / REPORT_TOKEN 等环境变量
+# 从仅 root 可读（0600）的配置文件注入环境变量
 EnvironmentFile=/etc/server-monitor.env
-# 自动在 /var/lib 下创建持久化目录存放月/日累计流量状态（ProtectSystem=strict 下仍仅此目录可写）
-StateDirectory=server-monitor
-# 仅允许 root 读写该持久化目录
-StateDirectoryMode=0700
-# 使用系统自带 python3 直接运行采样上报器（-u 关闭 stdout/stderr 缓冲，实时输出至 journald）
+# -u 关闭 stdout/stderr 缓冲，实时输出至 journald
 ExecStart=/usr/bin/python3 -u /opt/server-monitor/agent.py
-# 异常退出后自动拉起，避免监控静默中断
+# 异常退出自动拉起
 Restart=always
 RestartSec=5s
-# 降低 CPU 调度优先级（+15），确保监控采样绝不影响业务容器响应
+# 降低 CPU 调度优先级（+15），避免影响业务进程
 Nice=15
-# 内存硬上限 64 MiB（常驻约 10–15 MiB，兼顾子进程余量并防极端异常 OOM）
+# 资源硬上限（常驻约 10–15 MiB）
 MemoryMax=64M
-# CPU 配额硬上限 15%，避免影响小规格云服务器突发积分与业务响应
 CPUQuota=15%
-# 进程新建文件默认掩码 0077（仅属主可读写）
+# 安全沙箱：无状态、零可写目录（根盘只读检测读取 PID 1 的 /proc/1/mounts）
 UMask=0077
-# 禁止进程及子进程通过 setuid 等途径提升权限
 NoNewPrivileges=true
-# 分配独立的私有 /tmp 命名空间，防止临时文件冲突或符号链接攻击
 PrivateTmp=true
-# 将整个根文件系统以只读方式挂载给本服务（StateDirectory 仍可写；根盘只读检测读取 /proc/1/mounts）
 ProtectSystem=strict
-# 对本服务隐藏 /home、/root 等用户目录，进一步缩小潜在攻击面
 ProtectHome=true
-# 标准输出与错误输出统一接入 systemd-journald，可用 journalctl -u server-monitor.service 查看
 StandardOutput=journal
 StandardError=journal
 
