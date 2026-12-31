@@ -1,0 +1,58 @@
+# GitHub Actions 工作流名称：自动将 worker/ 改动发布到 Cloudflare Workers
+name: Deploy Cloudflare Worker
+
+# 触发条件：仅当 worker/ 目录下文件（如 src/index.js 或 config.json 阈值）推送至 main 时运行
+# 好处：以后修改告警阈值只需在 GitHub 网页改完 worker/config.json 提交，15 秒自动生效，本地免装 Node
+on:
+  push:
+    branches: [main]
+    paths:
+      - "worker/**"
+  # 也支持在 Actions 页面手动触发重新部署
+  workflow_dispatch:
+
+# 最小权限：仅只读签出代码
+permissions:
+  contents: read
+
+# 并发控制：短时间内连续修改配置提交时，自动取消尚未跑完的旧部署，节省免费分钟数
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # 5 分钟超时护栏，避免网络异常长时间占用运行分钟
+    timeout-minutes: 5
+    steps:
+      # 步骤 1：签出代码
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 步骤 2：部署前置自检（未配置 CF Secrets 或未替换 D1 database_id 占位符时友好跳过，不报红叉）
+      - name: Check Cloudflare configuration
+        id: check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACC: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACC" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::未配置 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID，跳过自动部署 Worker。"
+          elif grep -q "REPLACE_WITH_YOUR_D1_DATABASE_ID" worker/wrangler.toml; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::请先在 worker/wrangler.toml 填入真实的 D1 database_id 后再部署。"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 步骤 3：自检通过后调用官方 wrangler-action v4 将 worker/ 目录打包部署至 Cloudflare（支持 JSON import with 语法）
+      - name: Deploy Worker via Wrangler
+        if: steps.check.outputs.ready == 'true'
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: "4"
+          workingDirectory: worker

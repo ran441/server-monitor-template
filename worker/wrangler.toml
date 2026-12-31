@@ -1,0 +1,26 @@
+# ============================================================
+# Cloudflare Worker 部署配置文件（免费套餐零绑卡即可运行）
+# ============================================================
+
+# Worker 服务名称，部署后默认域名为 https://server-monitor.<你的子域>.workers.dev
+name = "server-monitor"
+
+# Worker 入口脚本路径（相对 worker/ 目录）
+main = "src/index.js"
+
+# 运行时兼容日期（2026-01-01 原生支持标准 import ... with { type: "json" } 与现代 WebCrypto）
+compatibility_date = "2026-01-01"
+
+[triggers]
+# 定时触发器表达式（UTC 时间）：每 2 分钟执行一次 scheduled()
+# 用途：1) 检查 D1 中是否有机器超 offline_timeout_sec 未上报（失联检测）；2) 每日定点发汇总日报
+# 免费账号每账户上限 5 个 Cron Triggers，本项目仅占用 1 个
+crons = ["*/2 * * * *"]
+
+[[d1_databases]]
+# Worker 代码中通过 env.DB 访问绑定的 D1 SQLite 数据库
+binding = "DB"
+# D1 数据库可读名称（需先在 Cloudflare 控制台或 `npx wrangler d1 create` 创建）
+database_name = "server-monitor-db"
+# D1 唯一数据库 ID：创建 D1 后请将下方占位符替换为真实 UUID，否则 deploy-worker.yml 会自动跳过部署
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"

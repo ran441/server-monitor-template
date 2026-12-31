@@ -1,0 +1,33 @@
+# ============================================================
+# Git 换行符规范（强制统一为 LF，防止 Windows CRLF 破坏 Linux 执行）
+# 说明：.gitattributes 不支持行尾 # 注释，所有注释均单独成行
+# ============================================================
+
+# 默认将所有识别为文本的文件在检出与提交时自动规范化为 LF（\n）
+* text=auto eol=lf
+
+# Shell 安装脚本：含 \r 会导致 Linux 报 "/usr/bin/env: 'bash\r': No such file or directory"
+*.sh text eol=lf
+
+# Python 上报与发件脚本：确保 Linux shebang (#!/usr/bin/env python3) 正常识别
+*.py text eol=lf
+
+# systemd 服务与定时器单元文件：必须使用 LF 换行
+*.service text eol=lf
+*.timer text eol=lf
+
+# GitHub Actions 工作流 YAML
+*.yml text eol=lf
+
+# Cloudflare Worker 源码与 Node 单元测试脚本
+*.js text eol=lf
+*.mjs text eol=lf
+
+# 集中阈值配置文件
+*.json text eol=lf
+
+# Cloudflare D1 初始化 SQL 脚本
+*.sql text eol=lf
+
+# Cloudflare Wrangler 配置文件
+*.toml text eol=lf

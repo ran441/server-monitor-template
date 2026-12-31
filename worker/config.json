@@ -1,0 +1,45 @@
+{
+  "offline_timeout_sec": 180,
+  "offline_remind_sec": 21600,
+  "cooldown_sec": 3600,
+  "instant_cooldown_sec": 1800,
+  "min_hits": 2,
+  "max_dispatches_per_day": 20,
+  "max_servers": 10,
+  "strict_server_whitelist": false,
+  "daily_digest_hour_utc8": 21,
+  "weekly_digest_day_utc8": 1,
+  "weekly_digest_hour_utc8": 9,
+  "monthly_digest_hour_utc8": 9,
+  "retention_days": 35,
+  "defaults": {
+    "cpu_max_pct": 85,
+    "steal_max_pct": 25,
+    "iowait_max_pct": 25,
+    "mem_avail_min_mb": 150,
+    "mem_avail_crit_mb": 80,
+    "swap_max_pct": 50,
+    "disk_max_pct": 85,
+    "disk_crit_pct": 92,
+    "inode_max_pct": 85,
+    "inode_crit_pct": 95,
+    "fd_max_pct": 85,
+    "net_errs_warn": 1,
+    "net_drops_warn": 100,
+    "tcp_estab_max": 0,
+    "tcp_tw_max": 0,
+    "cert_min_days": 3,
+    "cert_crit_days": 1.5,
+    "monthly_tx_free_gb": 100,
+    "monthly_tx_warn_gb": 75,
+    "monthly_tx_crit_gb": 90
+  },
+  "servers": {
+    "example-server": {
+      "display_name": "示例服务器-1C1G",
+      "expected_containers": [],
+      "expected_services": ["nginx"],
+      "dashboard_url": "https://server-monitor.<your-subdomain>.workers.dev/dashboard"
+    }
+  }
+}

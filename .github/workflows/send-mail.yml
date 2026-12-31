@@ -1,0 +1,50 @@
+# GitHub Actions 工作流名称（显示在仓库 Actions 面板左侧）
+name: Send Alert Email
+
+# 触发方式：仅启用事件触发与手动触发，刻意不使用 on.schedule：
+#  1) 服务器正常时 0 触发，几乎不消耗私有库 2,000 分钟/月免费额度
+#  2) 彻底避开 GitHub 仓库 60 天无提交自动停用 schedule 定时任务的坑
+on:
+  # 由 Cloudflare Worker 调用 POST /repos/{owner}/{repo}/dispatches 触发
+  repository_dispatch:
+    # 必须与 worker/src/index.js 中发送的 event_type 保持一致
+    types: [server_monitor_alert]
+  # 允许你在 GitHub 网页手动点击 "Run workflow" 发送一封连通性测试邮件
+  workflow_dispatch:
+    inputs:
+      note:
+        description: "手动测试备注（点击 Run workflow 可立即验证邮件发送链路）"
+        required: false
+        default: "手动连通性测试"
+
+# 最小权限原则：本任务只需只读检出脚本，不需要写仓库或管理权限
+permissions:
+  contents: read
+
+jobs:
+  mail:
+    # 固定使用 ubuntu-latest（免费额度按 1x 计费；切勿改为 macos-latest 的 10x 倍率）
+    runs-on: ubuntu-latest
+    # 3 分钟硬超时护栏：防止 SMTP 网络异常挂死持续计费
+    timeout-minutes: 3
+    steps:
+      # 步骤 1：签出当前仓库以获取 .github/scripts/send_mail.py
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 步骤 2：调用纯标准库 Python 脚本发送中文 HTML 邮件
+      # 安全要点：所有动态参数一律经 env 传入，绝不直接拼进 run 命令字符串，彻底防命令注入
+      - name: Send email via QQ SMTP
+        env:
+          # 可选仓库 Variables 覆盖 SMTP 服务器与端口，默认直连 QQ 邮箱 465 SSL
+          SMTP_HOST: ${{ vars.SMTP_HOST || 'smtp.qq.com' }}
+          SMTP_PORT: ${{ vars.SMTP_PORT || '465' }}
+          # QQ 邮箱账号、16 位 SMTP 授权码与收件箱均从加密 Secrets 注入（日志自动打码）
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+          # 传入触发事件类型、Worker 发来的 JSON 载荷与手动测试备注
+          EVENT_NAME: ${{ github.event_name }}
+          CLIENT_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+          MANUAL_NOTE: ${{ inputs.note }}
+        run: python3 .github/scripts/send_mail.py
