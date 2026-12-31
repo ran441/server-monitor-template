@@ -325,7 +325,7 @@ export function renderDashboardHTML() {
       card.appendChild(top);
       const sp = s.snapshot || {};
       const lines = [
-        "CPU " + fmtNum(sp.cpu_pct, "%") + " (IOwait " + fmtNum(sp.iowait_pct, "%") + ") · 内存剩 " + (sp.mem_avail_mb != null ? Math.round(sp.mem_avail_mb) + " MiB" : "-") + " · 盘 " + fmtNum(sp.disk_used_pct, "%") + (sp.inode_used_pct != null ? " (inode " + fmtNum(sp.inode_used_pct, "%") + ")" : ""),
+        "CPU " + fmtNum(sp.cpu_pct, "%") + (sp.cpu_max_pct != null ? " (峰 " + fmtNum(sp.cpu_max_pct, "%") + ")" : "") + " · IOwait " + fmtNum(sp.iowait_pct, "%") + " · 内存剩 " + (sp.mem_avail_mb != null ? Math.round(sp.mem_avail_mb) + (sp.mem_avail_min_mb != null ? "(低" + Math.round(sp.mem_avail_min_mb) + ")" : "") + " MiB" : "-") + " · 盘 " + fmtNum(sp.disk_used_pct, "%") + (sp.inode_used_pct != null ? " (inode " + fmtNum(sp.inode_used_pct, "%") + ")" : ""),
         "本月出站 " + fmtNum(sp.monthly_tx_gb, " GiB", 2) + " / " + (sp.monthly_tx_free_gb || 100) + " GiB · 在线率 " + fmtNum(s.today_sla_pct, "%"),
         "FD " + fmtNum(sp.fd_used_pct, "%") + " · TCP E/TW/L " + (sp.tcp_estab != null ? sp.tcp_estab + "/" + (sp.tcp_tw || 0) + "/" + (sp.tcp_listen || 0) : "-") + (sp.failed_units && sp.failed_units.length ? " · 异常单元 " + sp.failed_units.length : "") + (sp.reboot_required ? " · 待重启" : "") + (sp.disk_read_only ? " · 根盘只读!" : ""),
         "最后上报 " + (s.last_seen_utc8 || "-")

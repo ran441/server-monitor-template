@@ -179,7 +179,10 @@ done
 install -d -m 0755 -o root -g root "${INSTALL_DIR}"
 install -m 0755 -o root -g root "${SCRIPT_DIR}/agent.py" "${INSTALL_DIR}/agent.py"
 install -m 0644 -o root -g root "${SCRIPT_DIR}/server-monitor.service" /etc/systemd/system/server-monitor.service
-install -m 0644 -o root -g root "${SCRIPT_DIR}/server-monitor.timer" /etc/systemd/system/server-monitor.timer
+# 清理旧版 oneshot 定时器（若从旧版升级）
+systemctl disable --now server-monitor.timer 2>/dev/null || true
+rm -f /etc/systemd/system/server-monitor.timer /run/server-monitor/last.json
+rmdir /run/server-monitor 2>/dev/null || true
 
 # 7. 安全原子写入 /etc/server-monitor.env：
 #    先创建同目录临时文件并立刻 chmod 0600，再写入密钥内容，最后 mv 原子替换，消除权限竞态窗口
@@ -198,15 +201,15 @@ EOF
 chown root:root "${TMP_ENV}"
 mv "${TMP_ENV}" "${ENV_FILE}"
 
-# 8. 编译检查 Python 语法，刷新 systemd 并启动 60s 定时器
+# 8. 编译检查 Python 语法，先做一次 --once 即时测试上报，再启用常驻采样服务
 python3 -m py_compile "${INSTALL_DIR}/agent.py"
 systemctl daemon-reload
-systemctl enable --now server-monitor.timer
-
-# 9. 立即手动触发一次采集上报，即时反馈连通性与 Token 是否正确
 echo "[ok] 安装完成！正在执行首次测试上报..."
-if systemctl start server-monitor.service; then
-  echo "[ok] 首次上报成功！每 60 秒自动运行（常驻内存 0 MiB）。"
+if /usr/bin/python3 "${INSTALL_DIR}/agent.py" --once; then
+  echo "[ok] 首次上报成功！"
 else
-  echo "[warn] 首次上报返回非 0，请查看日志: sudo journalctl -u server-monitor.service -n 20" >&2
+  echo "[warn] 首次上报返回非 0，请检查 /etc/server-monitor.env 与网络连通性。" >&2
 fi
+systemctl enable --now server-monitor.service
+systemctl restart server-monitor.service
+echo "[ok] 已启动常驻采样服务（本地 1s 采原始样本，每 60s 批量上报 1 次至 Worker 计算）。"

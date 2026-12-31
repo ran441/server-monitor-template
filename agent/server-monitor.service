@@ -1,33 +1,28 @@
 [Unit]
 # 服务简述（显示在 systemctl status 与 journalctl 中）
-Description=server-monitor minimal metrics reporter
+Description=server-monitor lightweight 1s sampler & 60s batch reporter
 # 等待系统网络栈完全上线后再运行，避免开机初期 DNS 未就绪直接报错
 After=network-online.target
 # 弱依赖 network-online.target（即便网络未就绪也不阻塞开机流程）
 Wants=network-online.target
 
 [Service]
-# oneshot：执行完 ExecStart 后进程即退出，不常驻后台，空闲常驻内存为 0 MiB
-Type=oneshot
+# simple：轻量常驻循环，每秒读 2 个 /proc 文件攒原始样本，每 60s 批量上报 1 次
+Type=simple
 # 从仅 root 可读（0600）的配置文件注入 SERVER_ID / REPORT_URL / REPORT_TOKEN 等环境变量
 EnvironmentFile=/etc/server-monitor.env
-# 自动在 /run (tmpfs 内存盘) 下创建 /run/server-monitor 目录存放 CPU 差值基准，零磁盘写入
-RuntimeDirectory=server-monitor
-# 仅允许 root 读写该运行时目录
-RuntimeDirectoryMode=0700
-# 关键配置：oneshot 退出后保留 /run/server-monitor/last.json，供 60 秒后的下一次采集算真实 CPU 均值
-RuntimeDirectoryPreserve=yes
 # 自动在 /var/lib 下创建持久化目录存放月/日累计流量状态（ProtectSystem=strict 下仍仅此目录可写）
 StateDirectory=server-monitor
 # 仅允许 root 读写该持久化目录
 StateDirectoryMode=0700
-# 使用系统自带 python3 直接运行上报脚本（零第三方依赖）
-ExecStart=/usr/bin/python3 /opt/server-monitor/agent.py
-# 单次采集超时护栏：防止 DNS/Socket 极端挂死使 oneshot 长期停在 activating 导致定时器停摆
-TimeoutStartSec=45s
+# 使用系统自带 python3 直接运行采样上报器（-u 关闭 stdout/stderr 缓冲，实时输出至 journald）
+ExecStart=/usr/bin/python3 -u /opt/server-monitor/agent.py
+# 异常退出后自动拉起，避免监控静默中断
+Restart=always
+RestartSec=5s
 # 降低 CPU 调度优先级（+15），确保监控采样绝不影响业务容器响应
 Nice=15
-# 内存硬上限 64 MiB（兼顾 Python 3.12 + ssl + openssl/systemctl 子进程余量并防极端异常 OOM）
+# 内存硬上限 64 MiB（常驻约 10–15 MiB，兼顾子进程余量并防极端异常 OOM）
 MemoryMax=64M
 # CPU 配额硬上限 15%，避免影响小规格云服务器突发积分与业务响应
 CPUQuota=15%
@@ -37,10 +32,13 @@ UMask=0077
 NoNewPrivileges=true
 # 分配独立的私有 /tmp 命名空间，防止临时文件冲突或符号链接攻击
 PrivateTmp=true
-# 将整个根文件系统以只读方式挂载给本服务（/run 下的 RuntimeDirectory 仍可写）
+# 将整个根文件系统以只读方式挂载给本服务（StateDirectory 仍可写；根盘只读检测读取 /proc/1/mounts）
 ProtectSystem=strict
 # 对本服务隐藏 /home、/root 等用户目录，进一步缩小潜在攻击面
 ProtectHome=true
 # 标准输出与错误输出统一接入 systemd-journald，可用 journalctl -u server-monitor.service 查看
 StandardOutput=journal
 StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

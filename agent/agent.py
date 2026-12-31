@@ -9,9 +9,11 @@ import http.client
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -19,7 +21,6 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_ENV_FILE = Path("/etc/server-monitor.env")
-RUNTIME_STATE_FILE = Path("/run/server-monitor/last.json")      # tmpfs：CPU tick + oom_kill 基准
 TRAFFIC_STATE_FILE = Path("/var/lib/server-monitor/traffic.json")  # 持久化：日/月流量与补报队列
 DOCKER_SOCK = "/var/run/docker.sock"
 
@@ -84,8 +85,8 @@ def calc_cpu(cur: dict[str, int], prev: dict[str, int] | None) -> tuple[float | 
     return pct(dt_tot - dt_idl), pct(dt_stl), iow
 
 
-def read_memory() -> dict[str, float]:
-    """解析 /proc/meminfo，返回物理内存与 Swap 统计（MiB / %）。"""
+def read_memory_kb() -> dict[str, int]:
+    """解析 /proc/meminfo 原始 KiB 数值（不做百分比换算，交由 Worker 统一计算）。"""
     info: dict[str, int] = {}
     with open("/proc/meminfo", "r", encoding="utf-8") as f:
         for line in f:
@@ -94,17 +95,20 @@ def read_memory() -> dict[str, float]:
                 tok = rest.strip().split()
                 if tok and tok[0].isdigit():
                     info[k] = int(tok[0])
-    tot = info.get("MemTotal", 0)
-    avail = info.get("MemAvailable", info.get("MemFree", 0))
-    sw_tot = info.get("SwapTotal", 0)
-    sw_used = max(0, sw_tot - info.get("SwapFree", 0))
     return {
-        "total_mb": round(tot / 1024, 1),
-        "avail_mb": round(avail / 1024, 1),
-        "used_pct": round(max(0, tot - avail) * 100.0 / tot, 1) if tot else 0.0,
-        "swap_total_mb": round(sw_tot / 1024, 1),
-        "swap_used_pct": round(sw_used * 100.0 / sw_tot, 1) if sw_tot else 0.0,
+        "total_kb": info.get("MemTotal", 0),
+        "avail_kb": info.get("MemAvailable", info.get("MemFree", 0)),
+        "swap_total_kb": info.get("SwapTotal", 0),
+        "swap_free_kb": info.get("SwapFree", 0),
     }
+
+
+def read_fast_sample(now_ts: int | None = None) -> tuple[list[int], int, int]:
+    """每秒采集 1 次原始 CPU tick 与内存/Swap 空闲 KiB，零子进程、零百分比计算。"""
+    c = read_cpu_ticks()
+    m = read_memory_kb()
+    ts = int(time.time()) if now_ts is None else now_ts
+    return [ts, c["total"], c["idle"], c["iowait"], c["steal"], m["avail_kb"], m["swap_free_kb"]], m["total_kb"], m["swap_total_kb"]
 
 
 def is_mount_readonly(mount_point: str = "/") -> bool:
@@ -424,7 +428,7 @@ def read_probes(ports: list[str], urls: list[str], budget_sec: float = 10.0) -> 
 
 
 def read_top_procs(limit: int = 3) -> list[str]:
-    """仅在压力升高或刚发生 OOM Kill 时读取 RSS Top N 进程。"""
+    """每次上报周期读取 RSS Top N 进程（无阈值判断，是否展示/告警交由 Worker 决定）。"""
     procs: list[tuple[int, str]] = []
     try:
         pids = [e for e in os.listdir("/proc") if e.isdigit()]
@@ -453,30 +457,25 @@ def _csv_env(name: str) -> list[str]:
     return [x.strip() for x in os.environ.get(name, "").split(",") if x.strip()]
 
 
-def collect_payload(server_id: str, dry_run: bool = False) -> tuple[dict[str, Any], dict[str, Any] | None]:
+def collect_payload(
+    server_id: str,
+    samples: list[list[int]] | None = None,
+    mem_total_kb: int = 0,
+    swap_total_kb: int = 0,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """组装 60s 批量上报载荷：附带每秒原始 samples（交由 Worker 计算均值/峰值/阈值）。"""
     now_ts = int(time.time())
     now_utc = dt.datetime.fromtimestamp(now_ts, tz=dt.timezone.utc)
     uptime_sec = int(float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0]))
     load = [float(x) for x in Path("/proc/loadavg").read_text(encoding="utf-8").split()[:3]]
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
 
-    rt_raw = _read_json(RUNTIME_STATE_FILE)
-    rt = rt_raw if rt_raw.get("boot_id") == boot_id else {}
-    cpu_cur = read_cpu_ticks()
-    cpu_pct, steal_pct, iowait_pct = calc_cpu(cpu_cur, rt.get("cpu"))
-    if cpu_pct is None:
+    if not samples:
+        s1, mem_total_kb, swap_total_kb = read_fast_sample(now_ts)
         time.sleep(0.35)
-        cpu_cur2 = read_cpu_ticks()
-        cpu_pct, steal_pct, iowait_pct = calc_cpu(cpu_cur2, cpu_cur)
-        cpu_cur = cpu_cur2
-    cur_oom = read_oom_kill()
-    prev_oom = rt.get("oom_kill")
-    if not dry_run:
-        _write_json(RUNTIME_STATE_FILE, {"boot_id": boot_id, "cpu": cpu_cur, "oom_kill": cur_oom})
+        s2, mem_total_kb, swap_total_kb = read_fast_sample()
+        samples = [s1, s2]
 
-    mem_info = read_memory()
-    oom_inc = cur_oom is not None and isinstance(prev_oom, int) and cur_oom > prev_oom
-    pressure = oom_inc or (cpu_pct or 0) >= 80 or (iowait_pct or 0) >= 25 or mem_info["avail_mb"] <= 180 or mem_info["swap_used_pct"] >= 50
     iface = os.environ.get("NET_IFACE", "").strip() or detect_default_iface()
     net_payload, next_traffic = compute_traffic_metrics(read_net_bytes(iface), boot_id, now_ts, _read_json(TRAFFIC_STATE_FILE) or None)
 
@@ -487,20 +486,18 @@ def collect_payload(server_id: str, dry_run: bool = False) -> tuple[dict[str, An
         "boot_id": boot_id,
         "uptime_sec": uptime_sec,
         "vcpu": os.cpu_count() or 1,
-        "cpu_pct": cpu_pct,
-        "steal_pct": steal_pct,
-        "iowait_pct": iowait_pct,
         "load": load,
-        "memory": mem_info,
+        "memory": {"total_kb": mem_total_kb, "swap_total_kb": swap_total_kb},
+        "samples": samples,
         "disk": read_disk("/"),
         "network": net_payload,
-        "oom_kill": cur_oom,
+        "oom_kill": read_oom_kill(),
         "fd": read_fd_usage(),
         "tcp": read_tcp_counts(),
         "failed_units": read_failed_units(10),
         "reboot_required": os.path.exists("/var/run/reboot-required"),
         "probes": read_probes(_csv_env("WATCH_PORTS"), _csv_env("WATCH_URLS")),
-        "top_procs": read_top_procs(3) if pressure else [],
+        "top_procs": read_top_procs(3),
         "docker": read_docker(),
         "services": read_services(_csv_env("WATCH_SERVICES")),
         "certs": read_certs(_csv_env("WATCH_CERTS"), now_utc),
@@ -512,8 +509,8 @@ def post_report(url: str, token: str, payload: dict[str, Any]) -> tuple[bool, st
         return False, "REPORT_URL must use https://"
     req = urllib.request.Request(
         url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}", "User-Agent": "server-monitor-agent/2.0"},
+        data=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}", "User-Agent": "server-monitor-agent/2.1"},
         method="POST",
     )
     try:
@@ -525,33 +522,89 @@ def post_report(url: str, token: str, payload: dict[str, Any]) -> tuple[bool, st
         return False, str(exc)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Minimal Linux metrics reporter for server-monitor")
-    ap.add_argument("--env", type=Path, default=DEFAULT_ENV_FILE)
-    ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
-
-    load_env_file(args.env)
-    server_id = os.environ.get("SERVER_ID", "").strip() or socket.gethostname()
-    url, token = os.environ.get("REPORT_URL", "").strip(), os.environ.get("REPORT_TOKEN", "").strip()
-    payload, next_traffic = collect_payload(server_id, dry_run=args.dry_run)
-    if args.dry_run:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
-    if not url or not token:
-        print("[error] REPORT_URL or REPORT_TOKEN missing in /etc/server-monitor.env", file=sys.stderr)
-        return 2
-
-    ok, info = post_report(url, token, payload)
+def _save_traffic(next_traffic: dict[str, Any] | None, ok: bool) -> None:
     if next_traffic is not None:
         if ok:
             for k in ("pending_rx", "pending_tx", "pending_errs", "pending_drops"):
                 next_traffic[k] = 0
         _write_json(TRAFFIC_STATE_FILE, next_traffic)
-    if not ok:
-        print(f"[warn] report failed: {info}", file=sys.stderr)
-        return 1
+
+
+def run_daemon(server_id: str, url: str, token: str, interval: int, sample_sec: float) -> int:
+    """轻量常驻采样循环：每秒读 2 个 /proc 文件攒原始样本，每 interval 秒发 1 次 POST。"""
+    stop_event = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda _s, _f: stop_event.set())
+
+    max_samples = max(2, int(round(interval / sample_sec)) + 1)
+    buf: list[list[int]] = []
+    mem_total_kb, swap_total_kb = 0, 0
+    next_sample = time.monotonic()
+    next_flush = next_sample + interval
+
+    while not stop_event.is_set():
+        now_m = time.monotonic()
+        try:
+            pt, mem_total_kb, swap_total_kb = read_fast_sample()
+            buf.append(pt)
+            if len(buf) > max_samples:
+                del buf[: len(buf) - max_samples]
+        except Exception as exc:
+            print(f"[warn] sample failed: {exc}", file=sys.stderr, flush=True)
+
+        if now_m >= next_flush and len(buf) >= 2:
+            batch = buf[:]
+            try:
+                payload, next_traffic = collect_payload(server_id, batch, mem_total_kb, swap_total_kb)
+                ok, info = post_report(url, token, payload)
+                _save_traffic(next_traffic, ok)
+                if not ok:
+                    print(f"[warn] report failed: {info}", file=sys.stderr, flush=True)
+            except Exception as exc:
+                print(f"[warn] flush failed: {exc}", file=sys.stderr, flush=True)
+            # 仅保留最后 1 个原始点作为下个 60s 窗口的 CPU tick 起点（连续覆盖无盲区）
+            buf = batch[-1:]
+            while next_flush <= time.monotonic():
+                next_flush += interval
+
+        next_sample += sample_sec
+        delay = next_sample - time.monotonic()
+        if delay < -sample_sec:
+            next_sample = time.monotonic()
+            delay = sample_sec
+        if delay > 0:
+            stop_event.wait(delay)
     return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Minimal Linux raw metrics sampler for server-monitor")
+    ap.add_argument("--env", type=Path, default=DEFAULT_ENV_FILE)
+    ap.add_argument("--once", action="store_true", help="collect once and exit")
+    ap.add_argument("--dry-run", action="store_true", help="collect once and print JSON without sending")
+    ap.add_argument("--interval", type=int, default=60, help="report interval in seconds (default: 60)")
+    ap.add_argument("--sample-sec", type=float, default=1.0, help="local raw sample interval in seconds (default: 1.0)")
+    args = ap.parse_args()
+
+    load_env_file(args.env)
+    server_id = os.environ.get("SERVER_ID", "").strip() or socket.gethostname()
+    url, token = os.environ.get("REPORT_URL", "").strip(), os.environ.get("REPORT_TOKEN", "").strip()
+    if args.dry_run:
+        payload, _ = collect_payload(server_id)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    if not url or not token:
+        print("[error] REPORT_URL or REPORT_TOKEN missing in /etc/server-monitor.env", file=sys.stderr)
+        return 2
+    if args.once:
+        payload, next_traffic = collect_payload(server_id)
+        ok, info = post_report(url, token, payload)
+        _save_traffic(next_traffic, ok)
+        if not ok:
+            print(f"[warn] report failed: {info}", file=sys.stderr)
+            return 1
+        return 0
+    return run_daemon(server_id, url, token, max(10, args.interval), max(0.5, args.sample_sec))
 
 
 if __name__ == "__main__":

@@ -58,8 +58,10 @@ def render_metric_grid(snap: dict[str, Any]) -> str:
     """渲染 2x2 核心资源卡片 + 可选月度流量通栏。"""
     if not snap:
         return ""
-    cpu = f"{snap['cpu_pct']}% (Steal {snap.get('steal_pct', 0)}%)" if snap.get("cpu_pct") is not None else "-"
-    mem = f"{round(snap['mem_avail_mb'])} / {round(snap.get('mem_total_mb') or 0)} MiB ({snap.get('mem_used_pct', '-')}%)" if snap.get("mem_avail_mb") is not None else "-"
+    cpu_pk = f" / 1s峰 {snap['cpu_max_pct']}%" if snap.get("cpu_max_pct") is not None else ""
+    cpu = f"{snap['cpu_pct']}% (Steal {snap.get('steal_pct', 0)}%{cpu_pk})" if snap.get("cpu_pct") is not None else "-"
+    mem_lo = f" / 1s低 {round(snap['mem_avail_min_mb'])}" if snap.get("mem_avail_min_mb") is not None else ""
+    mem = f"{round(snap['mem_avail_mb'])}{mem_lo} / {round(snap.get('mem_total_mb') or 0)} MiB ({snap.get('mem_used_pct', '-')}%)" if snap.get("mem_avail_mb") is not None else "-"
     disk = f"剩 {snap.get('disk_avail_gb', '-')} GiB ({snap.get('disk_used_pct', '-')}%)" if snap.get("disk_used_pct") is not None else "-"
     cell = lambda k, v: (
         '<td style="width:50%;padding:5px;"><div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:10px 12px;">'

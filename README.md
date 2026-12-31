@@ -2,8 +2,8 @@
 
 极简、全免费、职责清晰的 Linux 服务器监控、历史曲线看板与邮件告警方案（**L3 架构**）：
 
-- **服务器侧 (`agent/`)**：纯 Python 3 标准库脚本，**零第三方依赖、零公网端口、常驻内存 `0 MiB`**。统一采集全部主机指标（CPU / Steal / IOwait / 负载、内存 / Swap、根盘空间 / inode / 宿主机挂载命名空间 `/proc/1/mounts` 只读检测、日/月累计出站流量与丢包错包增量、内核 `oom_kill`、文件句柄 FD、TCP 连接统计、`systemd` 失败单元与指定服务、Docker 状态与重启计数、TLS 证书剩余天数、待重启标记、可选端口/HTTP 探活，以及资源压力或 OOM 时附带的 Top 3 内存进程），仅需填 **3 个必填参数**。
-- **Cloudflare 侧 (`worker/`)**：唯一大脑（免费 Worker + D1 SQLite）。极简 **3 张表**（`servers` + `metrics`[1 分钟级保留 **35 天**] + `meta`），查询时由 SQL `GROUP BY` 实时聚合为 **`1m / 5m / 1h / 日 / 周 / 月`**；集中管理阈值、**2–3 分钟内检测整机失联**、调度日报/周报/月报，并托管受口令保护的 **纯内联 SVG 图表看板 (`/dashboard`)**——即使被监控服务器宕机仍可查看近 35 天曲线。
+- **服务器侧 (`agent/`)**：纯 Python 3 标准库轻量常驻采样器，**零第三方依赖、零公网端口、常驻约 `10–15 MiB`（`MemoryMax=64M`）**。**每秒**读取 2 个 `/proc` 文件（CPU tick + 内存/Swap KiB，零子进程、零百分比/均值计算），**每 60 秒批量上报 1 次**（含最多 61 个原始点，约 `5 KiB`）并附带常规低频主机状态（根盘空间 / inode / `/proc/1/mounts` 只读检测、日/月累计出站流量与丢包错包增量、内核 `oom_kill`、FD、TCP、`systemd` 失败单元与指定服务、Docker、TLS 证书、待重启标记、可选探活、Top 3 内存进程），仅需填 **3 个必填参数**。
+- **Cloudflare 侧 (`worker/`)**：唯一计算与判定大脑（免费 Worker + D1 SQLite）。集中从每秒原始样本计算**分钟均值、1s CPU/IOwait/Steal 峰值、1s 最低可用内存与 Swap 峰值**；极简 **3 张表**（`servers` + `metrics`[1 分钟级保留 **35 天**] + `meta`），查询时由 SQL `GROUP BY` 实时聚合为 **`1m / 5m / 1h / 日 / 周 / 月`**；集中管理阈值、**2–3 分钟内检测整机失联**、调度日报/周报/月报，并托管受口令保护的 **纯内联 SVG 图表看板 (`/dashboard`)**。
 - **GitHub 侧 (`.github/`)**：统一代码仓库 + **唯一存放 SMTP 凭据的发件器**。纯 `repository_dispatch` 事件触发（无 `on: schedule`，避开 60 天无提交自动停用且几乎 0 分钟消耗），发送中文 HTML 告警、恢复、日报、周报与月报（自带纯 HTML 横向流量条形图）。
 
 ---
@@ -12,7 +12,7 @@
 
 ```mermaid
 flowchart LR
-    S["Linux 服务器 (agent.py)<br/>60s oneshot · 统一采集 + 流量统计"] -->|"HTTPS POST /report<br/>Bearer REPORT_TOKEN"| W["Cloudflare Worker<br/>阈值判定 · 失联检测 · 定时调度 · 图表 API"]
+    S["Linux 服务器 (agent.py)<br/>1s 原始采样 · 60s 批量上报"] -->|"HTTPS POST /report<br/>含 61 点原始 samples (~5 KiB)"| W["Cloudflare Worker<br/>聚合计算 · 阈值判定 · 失联检测 · 图表 API"]
     W <--> D["Cloudflare D1 (3 表)<br/>servers / metrics(35d) / meta"]
     U["浏览器 / 手机<br/>/dashboard (SHA-256 Cookie)"] <-->|"只读看板 · 纯 SVG 图表"| W
     W -->|"repository_dispatch<br/>(日限 20 次熔断)"| G["GitHub Actions<br/>send-mail.yml"]
@@ -26,11 +26,10 @@ flowchart LR
 ```text
 server-monitor/
 ├── agent/
-│   ├── agent.py                 # 全指标采集与日/月流量统计上报器（Python 3.7+ 标准库）
+│   ├── agent.py                 # 1s 原始采样 + 60s 批量上报器（Python 3.7+ 标准库，不做阈值/均值计算）
 │   ├── env.example              # /etc/server-monitor.env 配置模板（3 必填 + 5 可选）
-│   ├── server-monitor.service   # systemd oneshot（MemoryMax=64M，TimeoutStartSec=45s，StateDirectory）
-│   ├── server-monitor.timer     # 每 60s 运行一次（OnUnitInactiveSec=60s）
-│   └── install.sh               # 一键安装 / 无损升级 / --reconfigure / --uninstall
+│   ├── server-monitor.service   # systemd simple 常驻（MemoryMax=64M，Restart=always，StateDirectory）
+│   └── install.sh               # 一键安装 / 无损升级（自动清理旧 timer）/ --reconfigure / --uninstall
 ├── worker/
 │   ├── src/index.js             # CF Worker 核心：上报、告警、失联、日/周/月报、API 聚合
 │   ├── src/dashboard.js         # 零外部 CDN 响应式纯 SVG 图表看板（7 视图，自动合并柱状图）
@@ -292,13 +291,12 @@ curl -sS -i https://server-monitor.<你的子域>.workers.dev/api/overview
    | :--- | :--- | :--- |
    | `/opt/server-monitor/agent.py` | `0755 root:root` | 采集上报主脚本 |
    | `/etc/server-monitor.env` | `0600 root:root` | 配置与 `REPORT_TOKEN`（仅 root 可读） |
-   | `/etc/systemd/system/server-monitor.{service,timer}` | `0644` | `oneshot`（`MemoryMax=64M`、`TimeoutStartSec=45s`）+ 60s 定时器 |
-   | `/run/server-monitor/last.json` | `0700`（tmpfs） | 内存盘缓存 CPU tick 与 `oom_kill` 基准 |
+   | `/etc/systemd/system/server-monitor.service` | `0644` | `Type=simple` 常驻采样（`MemoryMax=64M`、`Restart=always`） |
    | `/var/lib/server-monitor/traffic.json` | `0700` | 持久化日/月累计流量及 `errs`/`drops` 补报队列 |
 
 4. **✅ 阶段验收 ③（心跳 + 看板 + `GH_PAT` 实弹演练）**
    ```bash
-   systemctl list-timers server-monitor.timer --no-pager
+   systemctl status server-monitor.service --no-pager
    sudo journalctl -u server-monitor.service -n 10 --no-pager
    ```
    在 D1 Console 查询：
@@ -306,11 +304,10 @@ curl -sS -i https://server-monitor.<你的子域>.workers.dev/api/overview
    SELECT server_id, datetime(last_seen, 'unixepoch', '+8 hours') AS last_seen_utc8, offline_since FROM servers;
    SELECT COUNT(*) AS metric_rows FROM metrics;
    ```
-   刷新 `/dashboard` 应看到机器在线卡片与最新指标。建议做一次 **失联/恢复演练**（此步同时首次验通 `CF Worker → GH_PAT → GitHub Actions → 邮箱` 链路；若 4 分钟未收到邮件，查看 Worker `日志 → 实时日志`）：
+   刷新 `/dashboard` 应看到机器在线卡片（含 `1s` 峰值/最低内存）与最新指标。建议做一次 **失联/恢复演练**（此步同时首次验通 `CF Worker → GH_PAT → GitHub Actions → 邮箱` 链路；若 4 分钟未收到邮件，查看 Worker `日志 → 实时日志`）：
    ```bash
-   sudo systemctl stop server-monitor.timer     # 等 3~4 分钟应收到 [失联告警] 邮件
-   sudo systemctl start server-monitor.timer
-   sudo systemctl start server-monitor.service  # 等 20~30 秒应收到 [已恢复] 邮件
+   sudo systemctl stop server-monitor.service   # 等 3~4 分钟应收到 [失联告警] 邮件
+   sudo systemctl start server-monitor.service  # 等 1 分钟内（或先跑 --once）应收到 [已恢复] 邮件
    ```
 
 ### ✅ 上线最终核对清单

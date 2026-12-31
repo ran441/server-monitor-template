@@ -135,18 +135,100 @@ const utc8MonthRange = (ym) => {
   return [Math.floor(Date.UTC(y, m - 1, 1) / 1000) - 28800, Math.floor(Date.UTC(y, m, 1) / 1000) - 28800];
 };
 
+const round1 = (v) => Math.round(v * 10) / 10;
+
+/**
+ * 集中聚合 agent 上报的秒级原始样本（每条: [ts, cpu_total, cpu_idle, cpu_iowait, cpu_steal, mem_avail_kb, swap_free_kb]）。
+ * 无 samples 字段时原样透传，保持兼容旧版 agent。
+ */
+export function aggregateSamples(payload) {
+  if (!Array.isArray(payload.samples) || payload.samples.length === 0) return payload;
+  const raw = payload.samples
+    .slice(-120)
+    .filter((s) => Array.isArray(s) && s.length >= 7 && s.slice(0, 7).every((x) => typeof x === "number" && Number.isFinite(x) && x >= 0));
+  if (!raw.length) return payload;
+
+  let cpuS = 0, stlS = 0, iowS = 0, cpuN = 0, iowN = 0;
+  let cpuMax = null, stlMax = null, iowMax = null;
+  for (let i = 1; i < raw.length; i += 1) {
+    const p = raw[i - 1], c = raw[i];
+    const dtTot = c[1] - p[1], dtIdl = c[2] - p[2], dtIow = c[3] - p[3], dtStl = c[4] - p[4];
+    if (dtTot <= 0 || dtIdl < 0 || dtStl < 0) continue;
+    const clamp = (v) => Math.max(0, Math.min(100, (v * 100) / dtTot));
+    const cpu = clamp(dtTot - dtIdl), stl = clamp(dtStl);
+    cpuS += cpu; stlS += stl; cpuN += 1;
+    cpuMax = maxOpt(cpuMax, cpu); stlMax = maxOpt(stlMax, stl);
+    if (dtIow >= 0) {
+      const iow = clamp(dtIow);
+      iowS += iow; iowN += 1; iowMax = maxOpt(iowMax, iow);
+    }
+  }
+
+  const memIn = isObj(payload.memory) ? payload.memory : {};
+  const totKb = numOrNull(memIn.total_kb) ?? (numOrNull(memIn.total_mb) !== null ? memIn.total_mb * 1024 : 0);
+  const swTotKb = numOrNull(memIn.swap_total_kb) ?? (numOrNull(memIn.swap_total_mb) !== null ? memIn.swap_total_mb * 1024 : 0);
+  const memPts = raw.length > 1 ? raw.slice(1) : raw;
+  let availS = 0, availMin = null, usedS = 0, usedMax = null, swS = 0, swMax = null, memN = 0;
+  for (const s of memPts) {
+    const avMb = s[5] / 1024;
+    availS += avMb; availMin = minOpt(availMin, avMb); memN += 1;
+    if (totKb > 0) {
+      const u = Math.max(0, ((totKb - s[5]) * 100) / totKb);
+      usedS += u; usedMax = maxOpt(usedMax, u);
+    }
+    if (swTotKb > 0) {
+      const sw = Math.max(0, ((swTotKb - s[6]) * 100) / swTotKb);
+      swS += sw; swMax = maxOpt(swMax, sw);
+    }
+  }
+
+  const outMem = { ...memIn };
+  if (memN > 0) {
+    outMem.total_mb = round1(totKb / 1024);
+    outMem.avail_mb = round1(availS / memN);
+    outMem.avail_min_mb = round1(availMin);
+    if (totKb > 0) {
+      outMem.used_pct = round1(usedS / memN);
+      outMem.used_max_pct = round1(usedMax);
+    }
+    outMem.swap_total_mb = round1(swTotKb / 1024);
+    if (swTotKb > 0) {
+      outMem.swap_used_pct = round1(swS / memN);
+      outMem.swap_used_max_pct = round1(swMax);
+    } else if (outMem.swap_used_pct === undefined) {
+      outMem.swap_used_pct = 0;
+    }
+  }
+
+  return {
+    ...payload,
+    cpu_pct: cpuN > 0 ? round1(cpuS / cpuN) : numOrNull(payload.cpu_pct),
+    steal_pct: cpuN > 0 ? round1(stlS / cpuN) : numOrNull(payload.steal_pct),
+    iowait_pct: iowN > 0 ? round1(iowS / iowN) : numOrNull(payload.iowait_pct),
+    cpu_max_pct: cpuMax !== null ? round1(cpuMax) : null,
+    steal_max_pct: stlMax !== null ? round1(stlMax) : null,
+    iowait_max_pct: iowMax !== null ? round1(iowMax) : null,
+    sample_count: Math.max(cpuN, memN),
+    memory: outMem,
+  };
+}
+
 function compactSnapshot(payload, freeTxGb = 100) {
   const mem = payload.memory || {}, disk = payload.disk || {}, net = payload.network || {};
   const fd = isObj(payload.fd) ? payload.fd : {}, tcp = isObj(payload.tcp) ? payload.tcp : {};
   return {
     cpu_pct: numOrNull(payload.cpu_pct),
+    cpu_max_pct: numOrNull(payload.cpu_max_pct),
     steal_pct: numOrNull(payload.steal_pct),
     iowait_pct: numOrNull(payload.iowait_pct),
+    sample_count: numOrNull(payload.sample_count),
     load: Array.isArray(payload.load) ? payload.load : [],
     mem_avail_mb: numOrNull(mem.avail_mb),
+    mem_avail_min_mb: numOrNull(mem.avail_min_mb),
     mem_total_mb: numOrNull(mem.total_mb),
     mem_used_pct: numOrNull(mem.used_pct),
     swap_used_pct: numOrNull(mem.swap_used_pct),
+    swap_used_max_pct: numOrNull(mem.swap_used_max_pct),
     disk_used_pct: numOrNull(disk.used_pct),
     disk_avail_gb: numOrNull(disk.avail_gb),
     disk_total_gb: numOrNull(disk.total_gb),
@@ -235,15 +317,18 @@ export function evaluateMetrics(payload, srvCfg, cfg) {
   const num = (v) => typeof v === "number";
   const opt = (k, def) => Number(th[k] ?? def);
 
-  if (num(payload.cpu_pct) && payload.cpu_pct >= opt("cpu_max_pct", 85))
-    add("cpu", "warn", "CPU 持续偏高", `当前 ${payload.cpu_pct}%（阈值 ≥ ${opt("cpu_max_pct", 85)}%，Steal ${payload.steal_pct ?? 0}%）`);
+  if (num(payload.cpu_pct) && payload.cpu_pct >= opt("cpu_max_pct", 85)) {
+    const pk = num(payload.cpu_max_pct) ? `，1s峰值 ${payload.cpu_max_pct}%` : "";
+    add("cpu", "warn", "CPU 持续偏高", `当前 ${payload.cpu_pct}%${pk}（阈值 ≥ ${opt("cpu_max_pct", 85)}%，Steal ${payload.steal_pct ?? 0}%）`);
+  }
   if (num(payload.steal_pct) && payload.steal_pct >= opt("steal_max_pct", 25))
     add("steal", "warn", "CPU Steal 过高", `Steal ${payload.steal_pct}%（疑似突发积分受限）`);
   if (num(payload.iowait_pct) && opt("iowait_max_pct", 25) > 0 && payload.iowait_pct >= opt("iowait_max_pct", 25))
     add("iowait", "warn", "磁盘 IOwait 过高", `IOwait ${payload.iowait_pct}%（疑似磁盘 I/O 瓶颈或限流）`);
 
   if (num(mem.avail_mb)) {
-    const info = `${Math.round(mem.avail_mb)} / ${Math.round(mem.total_mb || 0)} MiB（已用 ${mem.used_pct}%）`;
+    const lo = num(mem.avail_min_mb) ? `，1s最低 ${Math.round(mem.avail_min_mb)} MiB` : "";
+    const info = `${Math.round(mem.avail_mb)} / ${Math.round(mem.total_mb || 0)} MiB（已用 ${mem.used_pct}%${lo}）`;
     if (mem.avail_mb <= opt("mem_avail_crit_mb", 80)) add("mem", "crit", "内存严重不足", `可用仅 ${info}`);
     else if (mem.avail_mb <= opt("mem_avail_min_mb", 150)) add("mem", "warn", "可用内存偏低", `可用 ${info}`);
   }
@@ -411,12 +496,13 @@ export async function handleReport(request, env, cfg = defaultConfig, nowSec = M
       return jsonResp({ ok: false, error: "max_servers limit reached" }, 403);
   }
 
+  const eff = aggregateSamples(payload);
   const srvCfg = mergeServerCfg(cfg, serverId);
   const { time: timeUtc8 } = utc8Parts(nowSec);
   const instantCd = Math.max(60, Number(cfg.instant_cooldown_sec ?? 1800));
   const prevBase = safeObj(prevRow?.baseline_json), prevAlerts = safeObj(prevRow?.alerts_json);
-  const snap = compactSnapshot(payload, Number(srvCfg.thresholds.monthly_tx_free_gb ?? 100));
-  const inst = detectInstantEvents(prevRow, prevBase, prevAlerts, payload, nowSec, instantCd);
+  const snap = compactSnapshot(eff, Number(srvCfg.thresholds.monthly_tx_free_gb ?? 100));
+  const inst = detectInstantEvents(prevRow, prevBase, prevAlerts, eff, nowSec, instantCd);
 
   let nextOfflineSince = 0, nextLastOfflineAlert = 0;
   const prevOfflineSince = Number(prevRow?.offline_since || 0);
@@ -429,7 +515,7 @@ export async function handleReport(request, env, cfg = defaultConfig, nowSec = M
     if (!r.ok && !r.capped) { nextOfflineSince = prevOfflineSince; nextLastOfflineAlert = Number(prevRow?.last_offline_alert || 0); }
   }
 
-  const conds = evaluateMetrics(payload, srvCfg, cfg);
+  const conds = evaluateMetrics(eff, srvCfg, cfg);
   const alertsToSend = [...inst.alerts], nextAlerts = {}, firedPrev = new Map();
   for (const [k, c] of Object.entries(conds)) {
     const prev = hasOwn(prevAlerts, k) ? prevAlerts[k] : undefined;
@@ -493,7 +579,7 @@ export async function handleReport(request, env, cfg = defaultConfig, nowSec = M
        alerts_json = excluded.alerts_json, last_snapshot_json = excluded.last_snapshot_json`
   ).bind(serverId, nowSec, nextOfflineSince, nextLastOfflineAlert, JSON.stringify(nextBase), JSON.stringify(nextAlerts), JSON.stringify(snap)).run();
 
-  const mem = payload.memory || {}, disk = payload.disk || {}, net = payload.network || {};
+  const mem = eff.memory || {}, disk = eff.disk || {}, net = eff.network || {};
   const settled = dispatchRes.ok || dispatchRes.capped;
   await env.DB.prepare(
     `INSERT INTO metrics (server_id, ts, cpu_pct, steal_pct, mem_avail_mb, mem_used_pct, disk_used_pct, tx_bytes, rx_bytes, alert_count, reboot_count)
@@ -502,7 +588,7 @@ export async function handleReport(request, env, cfg = defaultConfig, nowSec = M
        mem_avail_mb = excluded.mem_avail_mb, mem_used_pct = excluded.mem_used_pct, disk_used_pct = excluded.disk_used_pct,
        tx_bytes = excluded.tx_bytes, rx_bytes = excluded.rx_bytes, alert_count = excluded.alert_count, reboot_count = excluded.reboot_count`
   ).bind(
-    serverId, nowSec, numOrNull(payload.cpu_pct), numOrNull(payload.steal_pct),
+    serverId, nowSec, numOrNull(eff.cpu_pct), numOrNull(eff.steal_pct),
     numOrNull(mem.avail_mb), numOrNull(mem.used_pct), numOrNull(disk.used_pct),
     Math.round(nonNeg(net.tx_delta_bytes)), Math.round(nonNeg(net.rx_delta_bytes)),
     alertsToSend.length > 0 && settled ? 1 : 0, inst.hasReboot && settled ? 1 : 0

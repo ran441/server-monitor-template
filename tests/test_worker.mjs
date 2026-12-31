@@ -13,6 +13,7 @@
 
 import assert from "node:assert/strict";
 import {
+  aggregateSamples,
   handleApiMetrics,
   handleApiOverview,
   handleDashboard,
@@ -539,7 +540,67 @@ async function runTests() {
   }
   assert.deepEqual(dispatches[e2Before].body.client_payload.snapshot.top_procs, ["python3:320M"]);
 
-  console.log("ALL WORKER V3 (3-TABLE MINUTE-LEVEL / DASHBOARD / DIGEST / EXTENDED METRICS / GUARDRAIL) TESTS PASSED!");
+  // 12. 秒级原始样本批量上报（Worker 侧集中计算均值 / 1s峰值 / 最低可用内存 + 兼容旧载荷 + 61 点体积 < 32 KiB）
+  const rawSamples = [
+    [et, 1000, 900, 10, 0, 512000, 1024000],     // baseline t=0
+    [et + 1, 1100, 990, 15, 5, 409600, 1024000], // cpu 10%, iow 5%, steal 5%, avail 400 MiB
+    [et + 2, 1200, 1000, 25, 5, 204800, 512000], // cpu 90%, iow 10%, steal 0%, avail 200 MiB, swap 50%
+  ];
+  const agg = aggregateSamples({
+    memory: { total_kb: 1024000, swap_total_kb: 1024000 },
+    samples: rawSamples,
+  });
+  assert.equal(agg.cpu_pct, 50);
+  assert.equal(agg.cpu_max_pct, 90);
+  assert.equal(agg.steal_pct, 2.5);
+  assert.equal(agg.iowait_pct, 7.5);
+  assert.equal(agg.iowait_max_pct, 10);
+  assert.equal(agg.memory.avail_mb, 300);
+  assert.equal(agg.memory.avail_min_mb, 200);
+  assert.equal(agg.memory.swap_used_pct, 25);
+  assert.equal(agg.memory.swap_used_max_pct, 50);
+  assert.equal(agg.sample_count, 2);
+
+  // 61 个原始点（覆盖完整 60s）序列化体积远小于 32 KiB
+  const batch61 = Array.from({ length: 61 }, (_, i) => [et + i, 10000000 + i * 100, 9000000 + i * 80, 1000 + i, 50 + (i % 2), 450000 - i * 100, 1500000]);
+  const sDb = new MockD1();
+  const sEnv = { ...env, DB: sDb };
+  const sPayload = makePayload({
+    cpu_pct: undefined, steal_pct: undefined, iowait_pct: undefined,
+    memory: { total_kb: 1024000, swap_total_kb: 1572864 },
+    samples: batch61,
+  });
+  delete sPayload.cpu_pct;
+  assert.ok(Buffer.byteLength(JSON.stringify(sPayload), "utf8") < 8192, "61-sample payload should stay well under 8 KiB");
+  const rSample = await handleReport(makeReq(sPayload), sEnv, TEST_CFG, et + 300);
+  assert.equal(rSample.status, 200);
+  const sSnap = JSON.parse(sDb.servers.get("srv-1").last_snapshot_json);
+  assert.equal(sSnap.cpu_pct, 20);
+  assert.equal(sSnap.cpu_max_pct, 20);
+  assert.equal(sSnap.sample_count, 60);
+  assert.ok(sSnap.mem_avail_min_mb < sSnap.mem_avail_mb);
+  assert.equal(sDb.metrics.get(`srv-1|${et + 300}`).cpu_pct, 20);
+
+  // 告警详情应包含 1s 峰值/最低值
+  const s2Before = dispatches.length;
+  await handleReport(
+    makeReq(makePayload({
+      memory: { total_kb: 1024000, swap_total_kb: 1024000 },
+      samples: [
+        [et, 1000, 900, 0, 0, 102400, 1024000],
+        [et + 1, 1100, 910, 0, 0, 102400, 1024000],
+        [et + 2, 1200, 915, 0, 0, 61440, 1024000],
+      ],
+    })),
+    sEnv,
+    { ...TEST_CFG, min_hits: 1 },
+    et + 360
+  );
+  const s2Items = dispatches[s2Before].body.client_payload.items;
+  assert.ok(s2Items.some((x) => x.title === "CPU 持续偏高" && x.detail.includes("1s峰值 95%")));
+  assert.ok(s2Items.some((x) => x.title === "内存严重不足" && x.detail.includes("1s最低 60 MiB")));
+
+  console.log("ALL WORKER (3-TABLE / RAW 1S SAMPLES / DASHBOARD / DIGEST / EXTENDED METRICS / GUARDRAIL) TESTS PASSED!");
 }
 
 runTests().catch((err) => {

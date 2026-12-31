@@ -209,7 +209,17 @@ def test_agent_helpers():
         # mock 读取了 tcp 和 tcp6 两次，所以每项计数翻倍
         assert tcp_res == {"established": 2, "time_wait": 2, "listen": 2}
 
-    # 校验邮件渲染包含新增系统详情 / Top 进程 / 探活 / 异常单元
+    # 校验 read_memory_kb / read_fast_sample 返回原始整数（不做百分比计算）
+    fake_mem = "MemTotal:       930816 kB\nMemAvailable:   430080 kB\nSwapTotal:     1572864 kB\nSwapFree:      1500000 kB\n"
+    with patch("builtins.open", mock_open(read_data=fake_mem)):
+        mk = ag.read_memory_kb()
+        assert mk == {"total_kb": 930816, "avail_kb": 430080, "swap_total_kb": 1572864, "swap_free_kb": 1500000}
+    with patch.object(ag, "read_cpu_ticks", return_value={"total": 1000, "idle": 900, "iowait": 20, "steal": 5}), \
+         patch.object(ag, "read_memory_kb", return_value={"total_kb": 930816, "avail_kb": 430080, "swap_total_kb": 1572864, "swap_free_kb": 1500000}):
+        pt, tot_kb, sw_kb = ag.read_fast_sample(1700000000)
+        assert pt == [1700000000, 1000, 900, 20, 5, 430080, 1500000] and tot_kb == 930816 and sw_kb == 1572864
+
+    # 校验邮件渲染包含新增系统详情 / Top 进程 / 探活 / 异常单元 / 1s 峰值与最低值
     _, txt_ext, html_ext = sm_mod_for_ext().render_email({
         "kind": "alert",
         "severity": "crit",
@@ -217,6 +227,11 @@ def test_agent_helpers():
         "items": [{"title": "触发内核 OOM Kill", "detail": "oom_kill 0 → 1"}],
         "snapshot": {
             "cpu_pct": 40,
+            "cpu_max_pct": 92.5,
+            "mem_avail_mb": 220,
+            "mem_avail_min_mb": 140,
+            "mem_total_mb": 909,
+            "mem_used_pct": 75.8,
             "iowait_pct": 12.5,
             "inode_used_pct": 88.2,
             "fd_used_pct": 15.0,
@@ -230,7 +245,7 @@ def test_agent_helpers():
             "top_procs": ["python3:310M"],
         },
     })
-    assert "certbot.service" in txt_ext and "python3:310M" in html_ext and "根盘只读!" in txt_ext and "127.0.0.1:8080:失败" in html_ext
+    assert "certbot.service" in txt_ext and "python3:310M" in html_ext and "根盘只读!" in txt_ext and "127.0.0.1:8080:失败" in html_ext and "1s峰 92.5%" in html_ext and "1s低 140" in html_ext
 
     # 校验 load_env_file 仅剥离成对首尾引号，保留等号与值内部单引号
     with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tf:
