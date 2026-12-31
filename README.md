@@ -154,15 +154,7 @@ server-monitor/
   1. 左侧 **`Storage & Databases` → `D1 SQL Database` → `Create`**，名称填 **`server-monitor-db`**，区域 `Automatic` → **`Create`**，复制 **`Database ID`**。
   2. 进入 **`Console`** 标签页。
      > ⚠️ D1 网页 Console 对 `--` 注释敏感，直接粘贴带注释的 `worker/schema.sql` 可能报 `No SQL statements detected.`，**请直接复制下方纯净无注释 SQL 执行**：
-  3. *(仅升级旧版表时先执行清理)*：
-     ```sql
-     DROP TABLE IF EXISTS alert_state;
-     DROP TABLE IF EXISTS metrics_5m;
-     DROP TABLE IF EXISTS metrics_hourly;
-     DROP TABLE IF EXISTS metrics_daily;
-     DROP TABLE IF EXISTS servers;
-     ```
-  4. 执行建表 SQL（若提示一次只能跑一条，请分 3 次单条执行）：
+  3. 执行建表 SQL（若提示一次只能跑一条，请分 3 次单条执行）：
      ```sql
      CREATE TABLE IF NOT EXISTS servers (
        server_id TEXT PRIMARY KEY,
@@ -194,7 +186,7 @@ server-monitor/
        value TEXT NOT NULL
      );
      ```
-  5. 验证：`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;` 应返回 **`meta`、`metrics`、`servers`**。
+  4. 验证：`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;` 应返回 **`meta`、`metrics`、`servers`**。
 
 - **方式 B（命令行 Wrangler，需 Node.js 18+）**：
   ```bash
